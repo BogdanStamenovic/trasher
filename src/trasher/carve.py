@@ -169,6 +169,7 @@ def scan(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     limit: int | None = None,
     progress: ProgressCallback | None = None,
+    header_end: int | None = None,
 ) -> Iterator[Hit]:
     """Scan ``stream`` for occurrences of any of ``signatures``.
 
@@ -189,6 +190,15 @@ def scan(
         limit: Stop after yielding this many hits.
         progress: Optional callback invoked as ``progress(bytes_read,
             total)`` after each chunk is read.
+        header_end: If set, a header match is only accepted when
+            ``hit_offset < header_end``; footer searching and length
+            bounding still run out to ``end`` as usual. This lets a caller
+            scan a bounded region (e.g. a locality-heuristic region from
+            ``trasher.locate``) and still find a file whose header starts
+            inside that region but whose body runs past it, without
+            requiring the header itself to start anywhere in the wider
+            range. ``None`` (the default) preserves the original
+            behaviour, where ``end`` alone bounds header acceptance.
 
     Yields:
         Hit objects in ascending offset order.
@@ -211,18 +221,26 @@ def scan(
     tail = b""
     yielded = 0
 
-    while pos < scan_end:
+    # Headers can only be *accepted* below header_end, so there is no reason to
+    # read past it in this loop -- only far enough beyond that a header
+    # straddling the boundary is still assembled. Footer searches below do their
+    # own bounded seeks out to scan_end and are unaffected. Without this bound a
+    # caller scanning many small regions with a generous `end` (as --near does)
+    # would read vastly more than the region it actually cares about.
+    read_end = scan_end if header_end is None else min(scan_end, header_end + overlap)
+
+    while pos < read_end:
         if limit is not None and yielded >= limit:
             return
 
-        to_read = min(chunk_size, scan_end - pos)
+        to_read = min(chunk_size, read_end - pos)
         chunk = stream.read(to_read)
         if not chunk:
             break
 
         buffer = tail + chunk
         base_offset = pos - len(tail)
-        is_last_chunk = (pos + len(chunk) >= scan_end) or (len(chunk) < to_read)
+        is_last_chunk = (pos + len(chunk) >= read_end) or (len(chunk) < to_read)
 
         # A header match whose start position is within the final `overlap`
         # bytes of this buffer might be a false negative caused by missing
@@ -258,6 +276,8 @@ def scan(
 
             hit_offset = match_offset - sig.header_offset
             if hit_offset < start or hit_offset < 0:
+                continue
+            if header_end is not None and hit_offset >= header_end:
                 continue
 
             region_end = min(hit_offset + sig.max_size, scan_end)

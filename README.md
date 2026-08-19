@@ -88,6 +88,55 @@ sudo trasher carve /dev/sdb1 -o /mnt/other-disk/recovered
 `--offset`, `--end`, and `--max-size` accept plain byte counts or values
 with a `K`/`M`/`G` suffix (binary, e.g. `10M` = 10 * 1024 * 1024 bytes).
 
+### `--near FOLDER`: scan only where a folder used to live (Linux only)
+
+A deleted file has no directory entry, so it can't be located by path --
+but filesystems tend to allocate a file's blocks near its directory, so
+the *surviving* files in a folder reveal which physical regions of the
+partition that folder occupies. `--near FOLDER` maps those regions (via
+the `FIEMAP` ioctl on the folder's own files, no root required) and scans
+only them, instead of the whole device:
+
+```sh
+sudo trasher scan --near /mnt/hdd/Arch/permadel --types jpg,pdf
+sudo trasher carve --near ~/Documents -o /mnt/other-disk/recovered
+```
+
+`--near` derives the source device automatically, so it's used instead of
+(never together with) the positional `source`; `--offset`/`--end` are
+ignored (and warned about) when `--near` is given, since the region set
+already bounds the scan. `--margin N` (default `64M`) pads each
+surviving-file extent before merging adjacent ones into a region -- a
+larger margin covers more ground around each file at the cost of reading
+more data.
+
+Before scanning, `trasher` prints a summary of what it derived, e.g.:
+
+```
+near: /mnt/hdd/Arch/permadel -> /dev/sda3 | 3535 region(s), 548.7M of 930.9G (0.06%) | margin 64.0M
+```
+
+This was measured on a real 930.9G NTFS filesystem holding 115.6M of live
+data across 3529 files: with the default 64M margin, `--near` reduced the
+amount of data that needed scanning to 0.06% of the disk (548.7M instead
+of 930.9G) -- about **1700x less to read** -- while still finding the same
+files a full-disk scan would in that neighbourhood. The region count is
+high because subtracting the still-allocated blocks splits the
+neighbourhood into many small unallocated gaps; that is the point, since
+those gaps are exactly where deleted data survives. A naive "just take the min/max offset the folder's files
+span" bounding box, by contrast, covered 41% of that same disk and would
+have offered no real speedup; merging extents into tight regions (and
+subtracting back out the still-live blocks that already hold surviving
+files) is what makes this useful.
+
+**This is a locality heuristic, not a guarantee.** It finds deleted files
+that lived physically *near* the folder's surviving files, which is
+usually -- but not always -- where they still are. A folder every one of
+whose files has since been deleted has nothing left to map, so `--near`
+has no surviving extents to work from and will refuse to run; in that
+case, fall back to a full scan. A larger `--margin` trades scan speed for
+broader coverage around each surviving file.
+
 `trasher scan --json` prints one JSON object per hit (JSON Lines), one per
 line, to stdout, so it composes cleanly with `jq`, `grep`, etc. Progress
 and diagnostics always go to stderr, never stdout, so piping stdout stays

@@ -8,13 +8,14 @@ import json
 import os
 import stat as stat_module
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import TextIO
 
 from trasher import __version__
 from trasher.carve import (
     DEFAULT_CHUNK_SIZE,
     Hit,
+    OpenedSource,
     ProgressCallback,
     TrasherError,
     backing_devices,
@@ -22,11 +23,19 @@ from trasher.carve import (
     open_source,
     scan,
 )
+from trasher.locate import FolderMap, folder_regions
 from trasher.signatures import SIGNATURES, Signature, lookup
 
 __all__ = ["main"]
 
 _SIZE_MULTIPLIERS = {"K": 1024, "M": 1024**2, "G": 1024**3}
+
+#: Default --margin for --near: padding added around each of a folder's
+#: extents before merging into scan regions. 64 MiB was measured (see
+#: README) to be a strong default: on a 930.9G real-world filesystem it
+#: brought scan coverage down to 0.07% of the disk while still finding all
+#: the regions that mattered.
+_DEFAULT_NEAR_MARGIN = 64 * 1024 * 1024
 
 
 class UsageError(TrasherError):
@@ -117,6 +126,81 @@ def _progress_printer(source: str, err: TextIO, enabled: bool) -> ProgressCallba
     return _cb
 
 
+def _human_size(n: float) -> str:
+    """Format a byte count roughly the way `--near`'s summary line wants it.
+
+    Examples: 664.3M, 930.9G, 115.6M, 64.0M.
+    """
+    for unit, divisor in (("G", 1024**3), ("M", 1024**2), ("K", 1024)):
+        if n >= divisor:
+            return f"{n / divisor:.1f}{unit}"
+    return f"{n:.0f}B"
+
+
+def _resolve_source(args: argparse.Namespace, err: TextIO) -> tuple[str, FolderMap | None]:
+    """Resolve the ``source`` to scan/carve from either the positional arg or ``--near``.
+
+    Argument-level validation (making sure exactly one of the two was
+    given) already happened in :func:`main` via ``parser.error`` so that
+    it exits like any other argparse usage error; this only handles the
+    ``--near`` -> device/regions derivation.
+    """
+    if args.near is None:
+        return args.source, None
+
+    if args.offset or args.end is not None:
+        print("warning: --offset/--end are ignored when --near is used", file=err)
+
+    folder_map = folder_regions(args.near, margin=args.margin)
+    pct = 100 * folder_map.scan_bytes / folder_map.fs_size if folder_map.fs_size else 0.0
+    print(
+        f"near: {args.near} -> {folder_map.device} | "
+        f"{len(folder_map.regions)} region(s), "
+        f"{_human_size(folder_map.scan_bytes)} of {_human_size(folder_map.fs_size)} "
+        f"({pct:.2f}%) | margin {_human_size(args.margin)}",
+        file=err,
+    )
+    return folder_map.device, folder_map
+
+
+def _iter_region_hits(
+    opened: OpenedSource,
+    signatures: list[Signature],
+    regions: list[tuple[int, int]],
+    *,
+    limit: int | None,
+    progress: ProgressCallback | None,
+) -> Iterator[Hit]:
+    """Run :func:`~trasher.carve.scan` over each ``--near`` region in turn.
+
+    Each region is scanned with ``start=region_start``, ``header_end=region_end``
+    (so a header must start inside the region, but its body may run past it),
+    and ``end`` extended by the largest selected signature's ``max_size`` (capped
+    to the device size) so a file starting near the end of a region isn't cut
+    off from a footer/size that lies just beyond it. ``limit`` applies to the
+    total across every region.
+    """
+    max_size = max((sig.max_size for sig in signatures), default=0)
+    yielded = 0
+    for region_start, region_end in regions:
+        if limit is not None and yielded >= limit:
+            return
+        region_limit = None if limit is None else limit - yielded
+        region_read_end = min(region_end + max_size, opened.size)
+        for hit in scan(
+            opened.stream,
+            signatures,
+            start=region_start,
+            end=region_read_end,
+            chunk_size=DEFAULT_CHUNK_SIZE,
+            limit=region_limit,
+            progress=progress,
+            header_end=region_end,
+        ):
+            yield hit
+            yielded += 1
+
+
 def _hit_to_dict(hit: Hit) -> dict[str, object]:
     return {
         "offset": hit.offset,
@@ -140,7 +224,12 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("types", help="list supported file signatures")
 
     def add_filter_args(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("source", help="disk image file, or raw block device (requires root)")
+        sp.add_argument(
+            "source",
+            nargs="?",
+            default=None,
+            help="disk image file, or raw block device (requires root); omit when using --near",
+        )
         sp.add_argument(
             "--types",
             metavar="a,b,c",
@@ -151,21 +240,23 @@ def build_parser() -> argparse.ArgumentParser:
             type=parse_size,
             default=0,
             metavar="N",
-            help="absolute offset to start scanning at (supports K/M/G suffixes)",
+            help="absolute offset to start scanning at (supports K/M/G suffixes); "
+            "ignored when --near is used",
         )
         sp.add_argument(
             "--end",
             type=parse_size,
             default=None,
             metavar="N",
-            help="absolute offset to stop scanning at, exclusive (default: end of source)",
+            help="absolute offset to stop scanning at, exclusive (default: end of source); "
+            "ignored when --near is used",
         )
         sp.add_argument(
             "--limit",
             type=int,
             default=None,
             metavar="N",
-            help="stop after this many hits",
+            help="stop after this many hits (applies to the total across --near regions too)",
         )
         sp.add_argument(
             "--max-size",
@@ -173,6 +264,22 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             metavar="N",
             help="override every selected signature's max carve size",
+        )
+        sp.add_argument(
+            "--near",
+            metavar="FOLDER",
+            default=None,
+            help="scan only the disk region(s) near FOLDER's surviving files, instead of a "
+            "whole device -- a locality heuristic (see README). Derives the source device "
+            "automatically; mutually exclusive with the positional source. Requires Linux.",
+        )
+        sp.add_argument(
+            "--margin",
+            type=parse_size,
+            default=_DEFAULT_NEAR_MARGIN,
+            metavar="N",
+            help="padding added around each of FOLDER's extents before merging into scan "
+            "regions, only used with --near (supports K/M/G suffixes, default: 64M)",
         )
 
     scan_parser = subparsers.add_parser("scan", help="find and report deleted files without writing anything")
@@ -210,21 +317,27 @@ def cmd_types(args: argparse.Namespace, out: TextIO) -> int:
 
 def cmd_scan(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     signatures = _apply_max_size(_resolve_types(args.types), args.max_size)
-    _maybe_warn_root(args.source, err)
+    source, folder_map = _resolve_source(args, err)
+    _maybe_warn_root(source, err)
 
-    opened = open_source(args.source)
+    opened = open_source(source)
     try:
-        progress = _progress_printer(args.source, err, args.verbose)
-        end = args.end if args.end is not None else opened.size
-        hits = scan(
-            opened.stream,
-            signatures,
-            start=args.offset,
-            end=end,
-            chunk_size=DEFAULT_CHUNK_SIZE,
-            limit=args.limit,
-            progress=progress,
-        )
+        progress = _progress_printer(source, err, args.verbose)
+        if folder_map is not None:
+            hits = _iter_region_hits(
+                opened, signatures, folder_map.regions, limit=args.limit, progress=progress
+            )
+        else:
+            end = args.end if args.end is not None else opened.size
+            hits = scan(
+                opened.stream,
+                signatures,
+                start=args.offset,
+                end=end,
+                chunk_size=DEFAULT_CHUNK_SIZE,
+                limit=args.limit,
+                progress=progress,
+            )
 
         counts: dict[str, int] = {}
         if not args.json:
@@ -251,13 +364,14 @@ def cmd_scan(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
 def cmd_carve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     signatures = _apply_max_size(_resolve_types(args.types), args.max_size)
-    _maybe_warn_root(args.source, err)
+    source, folder_map = _resolve_source(args, err)
+    _maybe_warn_root(source, err)
 
     outdir = args.output
     os.makedirs(outdir, exist_ok=True)
 
     try:
-        source_dev = os.stat(args.source).st_dev
+        source_dev = os.stat(source).st_dev
         outdir_dev = os.stat(outdir).st_dev
     except OSError as exc:
         raise TrasherError(f"cannot stat source or output directory: {exc.strerror or exc}") from exc
@@ -266,8 +380,11 @@ def cmd_carve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     # os.stat("/dev/sda").st_dev describes devtmpfs, not the disk, so the check
     # would silently never fire in exactly the case it exists for. Resolve both
     # sides to the real backing disks and fall back to st_dev only when that
-    # mapping is unavailable (non-Linux, btrfs/ZFS, and similar).
-    source_disks = backing_devices(args.source)
+    # mapping is unavailable (non-Linux, btrfs/ZFS, and similar). When --near
+    # was used, `source` is already the derived device (e.g. /dev/sda3), so
+    # this also catches carving near a folder while writing output back onto
+    # the same physical disk.
+    source_disks = backing_devices(source)
     outdir_disks = backing_devices(outdir)
     if source_disks and outdir_disks:
         same_device = bool(source_disks & outdir_disks)
@@ -280,7 +397,7 @@ def cmd_carve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         if not args.unsafe_same_device:
             raise TrasherError(
                 f"refusing to carve into {outdir!r}: it is on the same device/filesystem as "
-                f"the source {args.source!r}"
+                f"the source {source!r}"
                 + (f" (shared block device: {shared})" if shared else "")
                 + ". Writing recovered files there risks overwriting "
                 "the very data you are trying to recover. Choose an output directory on a "
@@ -293,19 +410,24 @@ def cmd_carve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             file=err,
         )
 
-    opened = open_source(args.source)
+    opened = open_source(source)
     try:
-        progress = _progress_printer(args.source, err, args.verbose)
-        end = args.end if args.end is not None else opened.size
-        hits = scan(
-            opened.stream,
-            signatures,
-            start=args.offset,
-            end=end,
-            chunk_size=DEFAULT_CHUNK_SIZE,
-            limit=args.limit,
-            progress=progress,
-        )
+        progress = _progress_printer(source, err, args.verbose)
+        if folder_map is not None:
+            hits = _iter_region_hits(
+                opened, signatures, folder_map.regions, limit=args.limit, progress=progress
+            )
+        else:
+            end = args.end if args.end is not None else opened.size
+            hits = scan(
+                opened.stream,
+                signatures,
+                start=args.offset,
+                end=end,
+                chunk_size=DEFAULT_CHUNK_SIZE,
+                limit=args.limit,
+                progress=progress,
+            )
 
         counts: dict[str, int] = {}
         for hit in hits:
@@ -334,6 +456,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     out = sys.stdout
     err = sys.stderr
+
+    if args.command in ("scan", "carve"):
+        if args.source is None and args.near is None:
+            parser.error("either a positional source or --near FOLDER is required")
+        if args.source is not None and args.near is not None:
+            parser.error("source and --near FOLDER are mutually exclusive")
 
     try:
         if args.command == "types":

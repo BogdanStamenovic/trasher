@@ -211,6 +211,67 @@ def test_offset_and_end_bound_the_scan(tmp_path: Path, rng) -> None:
     assert hits[0].offset == second_off
 
 
+def test_header_end_rejects_header_starting_at_or_past_boundary(tmp_path: Path, rng) -> None:
+    """A header_end at (or before) the header's start offset must reject it.
+
+    This is the ``--near`` use case: a region's header may only start
+    inside the region itself.
+    """
+    img = tmp_path / "disk.img"
+    jpg = SIGNATURES["jpg"]
+    # header ... 50 bytes of "content" ... footer, so header and footer are
+    # comfortably separated and header_end can sit strictly between them.
+    offsets = build_image(img, rng, [1000, jpg.header, 50, jpg.footer, 100])
+    header_off, _footer_off = offsets
+
+    opened = open_source(str(img))
+    try:
+        hits = list(scan(opened.stream, [jpg], header_end=header_off))
+    finally:
+        opened.stream.close()
+
+    assert hits == []
+
+
+def test_header_end_accepts_header_just_inside_and_finds_full_footer_past_it(
+    tmp_path: Path, rng
+) -> None:
+    """A header starting just inside header_end is accepted, and the footer
+    search/length bounding is still allowed to run out to `end`, past
+    header_end."""
+    img = tmp_path / "disk.img"
+    jpg = SIGNATURES["jpg"]
+    offsets = build_image(img, rng, [1000, jpg.header, 50, jpg.footer, 100])
+    header_off, footer_off = offsets
+    expected_length = footer_off + len(jpg.footer) - header_off
+
+    opened = open_source(str(img))
+    try:
+        hits = list(scan(opened.stream, [jpg], header_end=header_off + 1))
+    finally:
+        opened.stream.close()
+
+    assert len(hits) == 1
+    assert hits[0].offset == header_off
+    assert hits[0].length == expected_length
+    assert not hits[0].truncated
+
+
+def test_header_end_none_keeps_default_behaviour(tmp_path: Path, rng) -> None:
+    img = tmp_path / "disk.img"
+    offsets = build_image(img, rng, [1000, JPEG_BYTES, 100])
+    (jpeg_off,) = offsets
+
+    opened = open_source(str(img))
+    try:
+        hits = list(scan(opened.stream, [SIGNATURES["jpg"]]))
+    finally:
+        opened.stream.close()
+
+    assert len(hits) == 1
+    assert hits[0].offset == jpeg_off
+
+
 def test_no_signatures_yields_nothing(tmp_path: Path, rng) -> None:
     img = tmp_path / "disk.img"
     build_image(img, rng, [100, JPEG_BYTES, 100])
@@ -381,3 +442,80 @@ def test_backing_devices_includes_whole_disk_for_a_partition() -> None:
 
 def test_backing_devices_returns_empty_for_missing_path(tmp_path: Path) -> None:
     assert backing_devices(str(tmp_path / "nope")) == set()
+
+
+class _CountingStream:
+    """Wraps a binary stream and tallies how many bytes are read through it."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._stream.read(size)
+        self.bytes_read += len(data)
+        return data
+
+    def seek(self, *args: int) -> int:
+        return self._stream.seek(*args)
+
+    def tell(self) -> int:
+        return self._stream.tell()
+
+
+def test_header_end_bounds_reading_not_just_matching(tmp_path: Path, rng) -> None:
+    """A small region must not read to `end` just because `end` is far away.
+
+    `--near` scans thousands of small regions with `end` extended by the
+    largest signature's max_size so a file can finish past its region. If the
+    main loop read all the way there, scanning a folder would read far more
+    than scanning the whole disk. Headers are only *accepted* below
+    header_end, so reading past it (beyond the straddle overlap) is waste.
+    """
+    img = tmp_path / "big.img"
+    img.write_bytes(filler(rng, 4_000_000))
+    size = img.stat().st_size
+
+    with img.open("rb") as raw:
+        stream = _CountingStream(raw)
+        stream.seek(1_000_000)
+        hits = list(
+            scan(
+                stream,
+                lookup(["png", "zip"]),
+                start=1_000_000,
+                end=size,  # deliberately far past the region of interest
+                header_end=1_000_000 + 4096,
+            )
+        )
+
+    assert hits == []
+    # Region of interest is 4 KiB; allow generous slack for chunking, but this
+    # must be nowhere near the ~3 MB that reading through to `end` would cost.
+    assert stream.bytes_read < 512 * 1024, f"read {stream.bytes_read} bytes for a 4 KiB region"
+
+
+def test_region_scanning_finds_only_files_inside_regions(tmp_path: Path, rng) -> None:
+    """Scanning a list of regions returns hits inside them and skips the rest."""
+    img = tmp_path / "disk.img"
+    first, second, third = build_image(
+        img, rng, [5000, PNG_BYTES, 5000, PNG_BYTES, 5000, ZIP_BYTES, 5000]
+    )
+
+    opened = open_source(str(img))
+    found = []
+    with opened.stream:
+        for region_start, region_end in [(first - 10, first + 10), (third - 10, third + 10)]:
+            found += [
+                h.offset
+                for h in scan(
+                    opened.stream,
+                    lookup(["png", "zip"]),
+                    start=region_start,
+                    end=opened.size,
+                    header_end=region_end,
+                )
+            ]
+
+    assert sorted(found) == [first, third]
+    assert second not in found

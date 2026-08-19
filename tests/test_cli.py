@@ -89,6 +89,33 @@ def test_cli_bad_arguments_exit_two() -> None:
     assert exc_info.value.code == 2
 
 
+def test_cli_scan_neither_source_nor_near_exits_two() -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["scan"])
+    assert exc_info.value.code == 2
+
+
+def test_cli_scan_both_source_and_near_exits_two(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["scan", str(tmp_path / "disk.img"), "--near", str(tmp_path)])
+    assert exc_info.value.code == 2
+
+
+def test_cli_carve_both_source_and_near_exits_two(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "carve",
+                str(tmp_path / "disk.img"),
+                "--near",
+                str(tmp_path),
+                "-o",
+                str(tmp_path / "out"),
+            ]
+        )
+    assert exc_info.value.code == 2
+
+
 def test_cli_carve_writes_files(tmp_path: Path, rng, capsys) -> None:
     img = tmp_path / "disk.img"
     offsets = build_image(img, rng, [100, JPEG_BYTES, 100])
