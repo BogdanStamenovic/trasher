@@ -415,6 +415,10 @@ def backing_devices(path: str) -> set[str]:
     and ZFS that don't report a real ``st_dev`` -- so callers must treat an
     empty result as "unknown", never as "safe".
     """
+    # os.major/os.minor and /sys are Linux-only; on other platforms there is
+    # no device mapping to resolve, and callers fall back to comparing st_dev.
+    if not hasattr(os, "major") or not os.path.isdir("/sys/dev/block"):
+        return set()
     try:
         info = os.stat(path)
     except OSError:

@@ -519,3 +519,18 @@ def test_region_scanning_finds_only_files_inside_regions(tmp_path: Path, rng) ->
 
     assert sorted(found) == [first, third]
     assert second not in found
+
+
+def test_backing_devices_is_safe_on_platforms_without_device_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows has no os.major/os.minor; backing_devices must not raise there.
+
+    This is what `trasher carve`'s same-device safety check calls, so an
+    AttributeError here takes down the whole carve command off Linux.
+    """
+    sample = tmp_path / "f.bin"
+    sample.write_bytes(b"x")
+    monkeypatch.delattr(os, "major", raising=False)
+
+    assert backing_devices(str(sample)) == set()
