@@ -24,3 +24,6 @@ command:
   linux: .venv/bin/trasher
   darwin: .venv/bin/trasher
   windows: '.venv\Scripts\trasher.exe'
+
+dependencies:
+  - python
